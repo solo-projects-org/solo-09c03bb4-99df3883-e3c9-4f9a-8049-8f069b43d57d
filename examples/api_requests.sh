@@ -33,8 +33,11 @@ PY
 curl -s -X POST "$BASE/api/v1/migration/batches" \
   -H 'Content-Type: application/json' -d @/tmp/batch.json; echo
 
-echo "== publish the verified batch (id=1)"
-curl -s -X POST "$BASE/api/v1/migration/batches/1/publish"; echo
+echo "== publish the verified batch (id=1); response header shows cached/rechecked"
+curl -sS -D /tmp/publish_headers.txt -o /tmp/publish.json \
+  -X POST "$BASE/api/v1/migration/batches/1/publish"
+cat /tmp/publish.json; echo
+grep -i '^X-Migration-Publish' /tmp/publish_headers.txt || true
 
 echo "== clean old copies of all published ranges for the day"
 curl -s -X POST "$BASE/api/v1/migration/cleanup" \

@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from . import service
@@ -46,7 +46,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="门店日结取数 API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "按流水号升序分页读取已关账门店日结。取数在旧仓与湖仓之间无缝切换："
         "湖仓副本必须与旧仓逐笔核对（流水号与金额分）一致才切换，"
@@ -143,12 +143,21 @@ def verify_batch(batch_id: int) -> VerifyResponse:
     response_model=BatchOut,
     summary="核对通过后切换该区间到湖仓供数",
 )
-def publish_batch(batch_id: int) -> BatchOut:
+def publish_batch(batch_id: int, response: Response) -> BatchOut:
     conn = get_conn()
+    checks: list[service.PublishCheck] = []
     try:
-        return service.publish_batch(conn, batch_id)
+        result = service.publish_batch(conn, batch_id, checks)
     finally:
         conn.close()
+    # Observability only; the receipt body/format is unchanged.  "cached"
+    # means the two detail reads were skipped and the stored conclusion was
+    # adopted; "rechecked" means the full row-level comparison was re-run.
+    if checks:
+        decision = checks[0]
+        response.headers["X-Migration-Publish-Check"] = decision.mode
+        response.headers["X-Migration-Publish-Reason"] = decision.reason
+    return result
 
 
 @app.post(
@@ -156,12 +165,24 @@ def publish_batch(batch_id: int) -> BatchOut:
     response_model=list[BatchOut],
     summary="按区间引用批量切换（逐区间独立事务）",
 )
-def publish_batches(req: PublishRequest) -> list[BatchOut]:
+def publish_batches(req: PublishRequest, response: Response) -> list[BatchOut]:
     conn = get_conn()
+    checks: list[service.PublishCheck] = []
     try:
-        return service.publish_batches(conn, req)
+        result = service.publish_batches(conn, req, checks)
     finally:
         conn.close()
+    if checks:
+        response.headers["X-Migration-Publish-Checks"] = ",".join(
+            decision.mode for decision in checks
+        )
+        response.headers["X-Migration-Publish-Cached"] = str(
+            sum(decision.mode == "cached" for decision in checks)
+        )
+        response.headers["X-Migration-Publish-Rechecked"] = str(
+            sum(decision.mode == "rechecked" for decision in checks)
+        )
+    return result
 
 
 @app.post(

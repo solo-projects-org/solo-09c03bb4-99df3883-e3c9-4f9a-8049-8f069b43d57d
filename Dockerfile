@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY data ./data
+COPY tools ./tools
 
 ENV SETTLEMENT_DB=/data/settlement.db \
     SAMPLE_CSV=/srv/data/old_warehouse.csv

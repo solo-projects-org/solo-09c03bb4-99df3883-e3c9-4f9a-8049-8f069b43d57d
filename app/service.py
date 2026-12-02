@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -46,6 +47,23 @@ from .models import (
 MAX_RANGE = 1_000_000
 MAX_PAGE_SIZE = 200
 DEFAULT_PAGE_SIZE = 20
+
+
+@dataclass(frozen=True)
+class PublishCheck:
+    """How one publish settled its verification at the switch instant.
+
+    ``mode="cached"`` means the stored conclusion of the last successful
+    check was adopted after the change journal proved the interval untouched;
+    neither detail table was read.  ``mode="rechecked"`` means the original
+    row-by-row comparison was re-run, with ``reason`` saying why the fast
+    path could not be used (``basis_missing`` / ``warehouse_changed``).
+    """
+
+    batch_id: int
+    mode: str
+    reason: str
+    first_mismatch: dict[str, Any] | None = None
 
 
 class ApiError(Exception):
@@ -288,6 +306,59 @@ def _compare(
     return old, lake, _diff(old, lake)
 
 
+# ---------------------------------------------------------------------------
+# Change journal / publish fast path
+# ---------------------------------------------------------------------------
+#
+# The triggers in db.SCHEMA append one row per affected key to
+# ``warehouse_change_log`` for every committed I/U/D on ledger_old or
+# ledger_lake, regardless of which connection issued it (the service, a
+# concurrent API request, or an operator correcting SQLite directly).  A batch
+# records the journal's high-water id at its last successful check; the
+# publish gate only has to look for journal rows past that watermark whose
+# key falls inside the interval.  The check runs inside ``BEGIN IMMEDIATE`` so
+# the watermark test and the state flip are one atomic switch decision: no
+# correction committing after the gate can be missed.
+
+
+def _current_log_seq(conn: sqlite3.Connection) -> int:
+    return int(
+        conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS m FROM warehouse_change_log"
+        ).fetchone()["m"]
+    )
+
+
+def _segment_change(
+    conn: sqlite3.Connection, batch: sqlite3.Row, basis_seq: int
+) -> sqlite3.Row | None:
+    """First journal entry past the watermark touching this interval's keys.
+
+    Key-scoped, so inserts/updates/deletes of *other* ranges -- including a
+    neighbouring segment's publish lake delivery or its old-copy cleanup --
+    never invalidate this batch's cached conclusion.
+    """
+    return conn.execute(
+        """
+        SELECT id, warehouse, op, biz_date, store_code, seq_no
+        FROM warehouse_change_log
+        WHERE id > ?
+          AND biz_date = ?
+          AND store_code = ?
+          AND seq_no BETWEEN ? AND ?
+        ORDER BY id
+        LIMIT 1
+        """,
+        (
+            basis_seq,
+            batch["biz_date"],
+            batch["store_code"],
+            batch["start_seq"],
+            batch["end_seq"],
+        ),
+    ).fetchone()
+
+
 def _record_check(
     conn: sqlite3.Connection,
     batch_id: int,
@@ -296,12 +367,14 @@ def _record_check(
     lake: dict[int, int],
     mismatch: dict[str, Any] | None,
     reason: str | None,
+    basis_seq: int | None = None,
 ) -> None:
     conn.execute(
         """
         UPDATE batches
         SET state = ?, old_rows = ?, old_sum_cents = ?,
-            lake_rows = ?, lake_sum_cents = ?, first_mismatch = ?, reason = ?
+            lake_rows = ?, lake_sum_cents = ?, first_mismatch = ?, reason = ?,
+            basis_log_seq = ?
         WHERE id = ?
         """,
         (
@@ -312,6 +385,7 @@ def _record_check(
             sum(lake.values()),
             json.dumps(mismatch, ensure_ascii=False) if mismatch else None,
             reason,
+            basis_seq,
             batch_id,
         ),
     )
@@ -462,7 +536,13 @@ def create_batch(conn: sqlite3.Connection, req: BatchRequest) -> VerifyResponse:
         mismatch = _diff(old, lake)
         state = "verified" if mismatch is None else "mismatch"
         reason = None if mismatch is None else "逐笔核对不一致，该段继续读旧仓"
-        _record_check(conn, batch_id, state, old, lake, mismatch, reason)
+        # Capture the journal high-water mark AFTER staging this delivery's
+        # own lake rows: their trigger entries are at or below this seq and
+        # must not count as later changes at publish time.
+        _record_check(
+            conn, batch_id, state, old, lake, mismatch, reason,
+            basis_seq=_current_log_seq(conn),
+        )
         batch = _get_batch(conn, batch_id)
         return _verification_response(batch, mismatch)
 
@@ -476,19 +556,46 @@ def verify_batch(conn: sqlite3.Connection, batch_id: int) -> VerifyResponse:
         old, lake, mismatch = _compare(conn, batch)
         state = "verified" if mismatch is None else "mismatch"
         reason = None if mismatch is None else "逐笔核对不一致，该段继续读旧仓"
-        _record_check(conn, batch_id, state, old, lake, mismatch, reason)
+        # A passing re-check is a fresh conclusion; re-arm the publish fast
+        # path with the current journal watermark.
+        _record_check(
+            conn, batch_id, state, old, lake, mismatch, reason,
+            basis_seq=_current_log_seq(conn),
+        )
         batch = _get_batch(conn, batch_id)
         return _verification_response(batch, mismatch)
 
 
-def publish_batch(conn: sqlite3.Connection, batch_id: int) -> BatchOut:
+def publish_batch(
+    conn: sqlite3.Connection,
+    batch_id: int,
+    checks: list[PublishCheck] | None = None,
+) -> BatchOut:
     """Switch one interval to the lakehouse.
 
-    The row-level check is repeated at the switch instant.  A failed re-check
-    leaves the interval on the old warehouse; the error is raised only after
-    the mismatch state has been committed.
+    Fast path (the publish-API optimisation): when the batch carries a journal
+    watermark from its last successful row-level check and the change journal
+    has no committed I/U/D on this interval's keys in either warehouse past
+    that watermark, the original conclusion is still valid at the switch
+    instant.  We publish that conclusion -- receipt counts and amounts come
+    from the recorded check -- without reading ``ledger_old`` or
+    ``ledger_lake`` detail rows.
+
+    Otherwise the original criteria are re-applied with full two-warehouse
+    reads: a legacy batch without a basis (e.g. a row left by the previous
+    release on the persisted volume), or a journal hit proving the segment
+    changed (including an operator's direct SQLite correction).  A failed
+    re-check records the first mismatch, commits the ``mismatch`` state and
+    raises 409; the interval keeps serving from the old warehouse.
+
+    The journal probe and the state flip happen in one ``BEGIN IMMEDIATE``
+    transaction, so a correction that commits concurrently is either visible
+    to the probe (-> re-check) or lands after the switch (the conclusion was
+    valid when adopted).
     """
     failure: dict[str, Any] | None = None
+    decision: PublishCheck | None = None
+    result: BatchOut | None = None
     with write_tx(conn):
         batch = _get_batch(conn, batch_id)
         if batch["state"] in ACTIVE_STATES:
@@ -499,17 +606,56 @@ def publish_batch(conn: sqlite3.Connection, batch_id: int) -> BatchOut:
                 "batch_not_verified",
                 f"批次 {batch_id} 尚未通过核对（当前 {batch['state']}）",
             )
-        old, lake, mismatch = _compare(conn, batch)
-        if mismatch is not None:
-            reason = "发布前复核不一致，该段继续读旧仓"
-            _record_check(conn, batch_id, "mismatch", old, lake, mismatch, reason)
-            failure = {"batch_id": batch_id, "mismatch": mismatch}
-        else:
+
+        basis_seq = batch["basis_log_seq"]
+        change = (
+            None
+            if basis_seq is None
+            else _segment_change(conn, batch, int(basis_seq))
+        )
+
+        if basis_seq is not None and change is None:
+            # ---- Fast path: adopt the recorded conclusion, skip detail reads.
             conn.execute(
                 "UPDATE batches SET state = 'published', published_at = ? WHERE id = ?",
                 (_now(), batch_id),
             )
             result = _batch_out(_get_batch(conn, batch_id))
+            decision = PublishCheck(batch_id, "cached", "unchanged_since_last_check")
+        else:
+            # ---- Slow path: re-check both warehouses with the original rules.
+            if basis_seq is None:
+                why = "basis_missing"
+            else:
+                why = (
+                    f"warehouse_changed:{change['warehouse']}:"
+                    f"{change['op']}:seq{change['seq_no']}"
+                )
+            old, lake, mismatch = _compare(conn, batch)
+            if mismatch is not None:
+                reason = "发布前复核不一致，该段继续读旧仓"
+                _record_check(
+                    conn, batch_id, "mismatch", old, lake, mismatch, reason,
+                    basis_seq=_current_log_seq(conn),
+                )
+                failure = {"batch_id": batch_id, "mismatch": mismatch}
+                decision = PublishCheck(batch_id, "rechecked", f"{why};mismatch", mismatch)
+            else:
+                # The fresh comparison is the conclusion adopted this time:
+                # persist its counts/sums and re-arm the watermark, then flip.
+                _record_check(
+                    conn, batch_id, "verified", old, lake, None, None,
+                    basis_seq=_current_log_seq(conn),
+                )
+                conn.execute(
+                    "UPDATE batches SET state = 'published', published_at = ? WHERE id = ?",
+                    (_now(), batch_id),
+                )
+                result = _batch_out(_get_batch(conn, batch_id))
+                decision = PublishCheck(batch_id, "rechecked", why)
+
+    if checks is not None and decision is not None:
+        checks.append(decision)
     if failure is not None:
         raise ApiError(
             409,
@@ -517,10 +663,15 @@ def publish_batch(conn: sqlite3.Connection, batch_id: int) -> BatchOut:
             "发布前复核不一致，该段继续读旧仓",
             detail=failure,
         )
+    assert result is not None
     return result
 
 
-def publish_batches(conn: sqlite3.Connection, req: PublishRequest) -> list[BatchOut]:
+def publish_batches(
+    conn: sqlite3.Connection,
+    req: PublishRequest,
+    checks: list[PublishCheck] | None = None,
+) -> list[BatchOut]:
     biz_date = _validate_date(req.biz_date)
     if not req.batches:
         raise ApiError(422, "empty_batches", "batches 不能为空")
@@ -543,8 +694,9 @@ def publish_batches(conn: sqlite3.Connection, req: PublishRequest) -> list[Batch
             )
         ids.append(row["id"])
     # One short transaction per range: a later failure cannot un-publish or
-    # partially apply an earlier one.
-    return [publish_batch(conn, batch_id) for batch_id in ids]
+    # partially apply an earlier one.  Each range independently takes the
+    # cached skip or the full re-check path.
+    return [publish_batch(conn, batch_id, checks) for batch_id in ids]
 
 
 def cleanup_old_copies(conn: sqlite3.Connection, req: CleanupRequest) -> CleanupResponse:
