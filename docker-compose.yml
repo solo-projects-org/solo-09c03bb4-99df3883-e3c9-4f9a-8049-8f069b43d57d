@@ -1,0 +1,20 @@
+services:
+  settlement-api:
+    build: .
+    image: settlement-api:1.0
+    ports:
+      - "8000:8000"
+    environment:
+      SETTLEMENT_DB: /data/settlement.db
+      SAMPLE_CSV: /srv/data/old_warehouse.csv
+    volumes:
+      - settlement-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  settlement-data:
